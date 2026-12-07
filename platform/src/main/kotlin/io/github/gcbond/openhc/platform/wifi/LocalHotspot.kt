@@ -80,8 +80,9 @@ interface LocalHotspotHandle {
 // 权限由调用方在开始前确认（见类注释）；没有时系统拒绝申请或回失败，都按失败报。
 @SuppressLint("MissingPermission")
 class LocalHotspotOwner private constructor(context: Context) {
-    /** 安卓 7.0 以前用界面 Context 取 WifiManager 会泄漏，统一从应用 Context 取；本对象不另外持有 Context。 */
-    private val wifi: WifiManager? = (context.applicationContext ?: context).getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    /** 安卓 7.0 以前用界面 Context 取 WifiManager 会泄漏，统一从应用 Context 取；本对象不另外持有界面 Context。 */
+    private val appContext: Context = context.applicationContext ?: context
+    private val wifi: WifiManager? = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
     private val thread = HandlerThread("OpenHC-Hotspot").also { it.start() }
     private val handler = Handler(thread.looper)
 
@@ -128,15 +129,15 @@ class LocalHotspotOwner private constructor(context: Context) {
     private var legacyDeadline = 0L
     private val legacyPollTask = Runnable { legacyPoll() }
 
-    /** 旧接口开热点前先关车机 WiFi 的超时与轮询任务（安卓 7.x 单射频车机开着 WiFi 直接开热点会导致假开启）。 */
-    private var legacyWifiOffDeadline = 0L
-    private val legacyWifiOffPollTask = Runnable { legacyWaitWifiOff() }
-    private val legacyEnableDelayedTask = Runnable {
-        val manager = wifi ?: return@Runnable rejected("拿不到系统的 WiFi 服务")
-        if (machine.phase != HotspotRequestMachine.Phase.REQUESTED) return@Runnable
-        before = snapshot()
-        enableLegacyNow(manager)
-    }
+    /** 旧接口：这次热点是不是经 `startTethering` 打开的（关的时候对应调 `stopTethering`）。 */
+    private var legacyUsedTethering = false
+
+    /** 旧接口：申请前车机热点本来就开着且已有网关地址（车主自己开的），结束时不关。 */
+    private var legacyWasAlreadyOn = false
+
+    /** 旧接口：申请前若残留无地址的异常热点状态，先关掉等它回到 DISABLED 再重开。 */
+    private var legacyResetDeadline = 0L
+    private val legacyResetPollTask = Runnable { legacyWaitDisabled() }
 
     /** 先开好留着时给的日志：没有连接用着热点时，申请和系统回话写到这里。 */
     private var standbyLog: ((String) -> Unit)? = null
@@ -269,10 +270,8 @@ class LocalHotspotOwner private constructor(context: Context) {
                 handler.postDelayed(poll, ADDRESS_POLL_MS)
                 return
             }
-            val snap = snapshot()
-            log("等待热点网卡地址超时，当前网卡快照：$snap，stationIp=${stationIpv4()}")
-            val waitSec = if (LegacyHotspot.isLegacy(Build.VERSION.SDK_INT)) LEGACY_ADDRESS_WAIT_MS / 1000 else ADDRESS_WAIT_MS / 1000
-            fail("热点开好了，但 $waitSec 秒内没在网卡上找到它的地址")
+            log("等待热点网卡地址超时，当前网卡快照：${snapshot()}，stationIp=${stationIpv4()}")
+            fail("热点开好了，但 ${ADDRESS_WAIT_MS / 1000} 秒内没在网卡上找到它的地址")
         }
 
         private fun ready(interfaceName: String, ip: String) {
@@ -308,8 +307,7 @@ class LocalHotspotOwner private constructor(context: Context) {
             if (read == null) return fail("读不到热点的配置")
             info = read
             stage = Stage.WAITING_ADDRESS
-            wlanFallbackAt = 0L
-            addressDeadline = now() + LEGACY_ADDRESS_WAIT_MS
+            addressDeadline = now() + ADDRESS_WAIT_MS
             pollAddress()
         }
 
@@ -433,70 +431,92 @@ class LocalHotspotOwner private constructor(context: Context) {
     // ---------------------------------------------------------------- 安卓 8.0 以下：旧的 setWifiApEnabled
 
     /**
-     * 走旧接口开热点（[LegacyHotspot]）。旧接口没有回调，只能开完轮询 `getWifiApState()`：
-     * 轮询到 `WIFI_AP_STATE_ENABLED` 才算开好，`FAILED` 或等太久算失败。
-     * 名字、密码由我们自己定，开好后读回来核对一遍。
-     *
-     * 安卓 7.x（尤其是高通 msm8953 / 比亚迪 DiLink 1.0 单射频车机）上，若车机 WiFi 处于开启状态直接调
-     * `setWifiApEnabled`，系统常会误报 `WIFI_AP_STATE_ENABLED` 但实际网卡没有分配 `192.168.43.1`。
-     * 因此先主动关闭车机 WiFi 并等到 `WIFI_STATE_DISABLED`，再重新拍快照开启热点。
+     * 走旧接口开热点（[LegacyHotspot]）。
+     * - 车机系统热点已经开着且网卡上已有可用网关地址（车主自己开的）：直接复用，连接结束时不关；
+     * - 残留了无地址的异常热点状态（如上次被裸 `setWifiApEnabled` 拉起但没配 IP）：先关闭重置再重新拉起；
+     * - 安卓 7.0～7.1（API 24～25）优先走 `IConnectivityManager.startTethering`，由系统 `Tethering` 服务完整分配
+     *   `192.168.43.1` 网关地址与 DHCP；不可用时再退回 `WifiManager.setWifiApEnabled`。
      */
-    @Suppress("DEPRECATION")
     private fun requestLegacy(manager: WifiManager, stationOn: Boolean) {
         if (!LegacyHotspot.available()) return rejected("这台车机的系统没有旧的热点接口，开不了热点")
         note(
             "向系统申请热点（安卓 ${Build.VERSION.RELEASE} 的旧接口，普通个人热点；" +
                 "车机 WiFi ${if (stationOn) "开着，当前连接 ${stationFrequency()} MHz" else "关着"}）",
         )
-        val wifiState = try {
-            manager.wifiState
-        } catch (e: RuntimeException) {
-            WifiManager.WIFI_STATE_DISABLED
+        val apState = LegacyHotspot.state(manager)
+        val existingIp = if (apState == WIFI_AP_STATE_ENABLED) {
+            LocalHotspotRules.pickInterface(emptyMap(), before, stationIpv4())
+        } else {
+            null
         }
-        if (stationOn || wifiState != WifiManager.WIFI_STATE_DISABLED) {
-            note("安卓 8.0 以下开热点前先关闭车机 WiFi（当前状态 $wifiState），避免单射频假开启")
-            try {
-                manager.isWifiEnabled = false
-            } catch (e: RuntimeException) {
-                note("关闭车机 WiFi 出错（${e.message}），继续尝试开热点")
-            }
-            legacyWifiOffDeadline = now() + LEGACY_WIFI_OFF_WAIT_MS
-            legacyWaitWifiOff()
+        if (apState == WIFI_AP_STATE_ENABLED && existingIp != null) {
+            note("车机系统热点本来就开着（网卡 ${existingIp.first}，${existingIp.second}），直接复用，结束时不关")
+            legacyWasAlreadyOn = true
+            legacyUsedTethering = false
+            before = emptyMap()
+            legacyDeadline = now() + LEGACY_START_WAIT_MS
+            legacyPoll()
             return
         }
-        enableLegacyNow(manager)
+        legacyWasAlreadyOn = false
+        if (apState == WIFI_AP_STATE_ENABLED || apState == WIFI_AP_STATE_ENABLING || apState == WIFI_AP_STATE_DISABLING) {
+            note("发现未配好网关地址的旧热点状态（$apState），先关闭重置再开启")
+            if (apState != WIFI_AP_STATE_DISABLING) {
+                try {
+                    LegacyHotspot.stopTethering(appContext)
+                    LegacyHotspot.enable(manager, null, false)
+                } catch (_: RuntimeException) {
+                }
+            }
+            legacyResetDeadline = now() + LEGACY_RESET_WAIT_MS
+            legacyWaitDisabled()
+            return
+        }
+        startLegacyNow(manager)
     }
 
-    /** 轮询等待车机 WiFi 彻底关闭，再延迟 200ms 让网卡释放后拉起旧接口热点。 */
-    private fun legacyWaitWifiOff() {
+    private fun legacyWaitDisabled() {
         val manager = wifi ?: return rejected("拿不到系统的 WiFi 服务")
         if (machine.phase != HotspotRequestMachine.Phase.REQUESTED) return
-        val wifiState = try {
-            manager.wifiState
-        } catch (e: RuntimeException) {
-            WifiManager.WIFI_STATE_DISABLED
-        }
-        if (wifiState == WifiManager.WIFI_STATE_DISABLED) {
-            note("车机 WiFi 已彻底关闭，稍候 200ms 后开启热点")
-            handler.postDelayed(legacyEnableDelayedTask, LEGACY_WIFI_OFF_SETTLE_MS)
-            return
-        }
-        if (now() >= legacyWifiOffDeadline) {
-            note("等待车机 WiFi 关闭超时（当前状态 $wifiState），继续尝试开启热点")
+        val apState = LegacyHotspot.state(manager)
+        if (apState == WIFI_AP_STATE_DISABLED || apState == -1 || now() >= legacyResetDeadline) {
             before = snapshot()
-            enableLegacyNow(manager)
+            startLegacyNow(manager)
             return
         }
-        handler.postDelayed(legacyWifiOffPollTask, LEGACY_WIFI_OFF_POLL_MS)
+        handler.postDelayed(legacyResetPollTask, LEGACY_RESET_POLL_MS)
     }
 
-    private fun enableLegacyNow(manager: WifiManager) {
+    private fun startLegacyNow(manager: WifiManager) {
         val config = try {
             LegacyHotspot.configuration()
         } catch (e: RuntimeException) {
             return rejected("拼不出热点配置：${e.javaClass.simpleName}")
         }
         legacyConfig = config
+        legacyUsedTethering = false
+
+        if (LegacyHotspot.usesTethering(Build.VERSION.SDK_INT)) {
+            val startedByTether = try {
+                LegacyHotspot.startTethering(appContext, manager, config) { code ->
+                    if (code != 0) handler.post { note("系统 startTethering 回报错误码：$code") }
+                }
+            } catch (e: SecurityException) {
+                note("startTethering 被系统拒绝（${e.message}），退回 setWifiApEnabled")
+                null
+            } catch (e: RuntimeException) {
+                note("startTethering 出错（${e.javaClass.simpleName}：${e.message}），退回 setWifiApEnabled")
+                null
+            }
+            if (startedByTether == true) {
+                legacyUsedTethering = true
+                note("系统收下了共享热点申请（startTethering），等热点和网关地址就绪")
+                legacyDeadline = now() + LEGACY_START_WAIT_MS
+                legacyPoll()
+                return
+            }
+        }
+
         val accepted = try {
             LegacyHotspot.enable(manager, config, true)
         } catch (e: SecurityException) {
@@ -556,10 +576,17 @@ class LocalHotspotOwner private constructor(context: Context) {
         return ReservationInfo(ssid, passphrase, current?.BSSID, security, hint)
     }
 
-    /** 关掉旧接口开的热点（[LegacyHotspot.enable] 传 null 表示关）。 */
+    /** 关掉旧接口开的热点；车主自己事先开着的热点不关。 */
     private fun releaseLegacy() {
+        if (legacyWasAlreadyOn) {
+            legacyWasAlreadyOn = false
+            return
+        }
+        val useTether = legacyUsedTethering
+        legacyUsedTethering = false
         val manager = wifi ?: return
         try {
+            if (useTether && LegacyHotspot.stopTethering(appContext)) return
             LegacyHotspot.enable(manager, null, false)
         } catch (e: RuntimeException) {
             // 关不掉也无妨：系统在本进程退出时会收回。
@@ -611,9 +638,9 @@ class LocalHotspotOwner private constructor(context: Context) {
         // 安卓 8.0 以下没有本地热点，走旧的 setWifiApEnabled（见 LegacyHotspot），关法也不一样。
         if (LegacyHotspot.isLegacy(Build.VERSION.SDK_INT)) {
             handler.removeCallbacks(legacyPollTask)
-            handler.removeCallbacks(legacyWifiOffPollTask)
-            handler.removeCallbacks(legacyEnableDelayedTask)
+            handler.removeCallbacks(legacyResetPollTask)
             legacyConfig = null
+            legacyInfo = null
             return releaseLegacy()
         }
         val held = reservation ?: return
@@ -769,16 +796,13 @@ class LocalHotspotOwner private constructor(context: Context) {
         /** 旧接口（安卓 8.0 以下）开热点：多久查一次状态、最多等多久。 */
         private const val LEGACY_POLL_MS = 250L
         private const val LEGACY_START_WAIT_MS = 10_000L
-
-        /** 旧接口开热点前等待车机 WiFi 彻底关闭的轮询与静置时间。 */
-        private const val LEGACY_WIFI_OFF_POLL_MS = 150L
-        private const val LEGACY_WIFI_OFF_WAIT_MS = 3_500L
-        private const val LEGACY_WIFI_OFF_SETTLE_MS = 200L
-
-        /** 旧接口（安卓 8.0 以下）热点开好后等网卡出现地址的上限（老车机 DHCP 较慢，放宽到 6 秒）。 */
-        private const val LEGACY_ADDRESS_WAIT_MS = 6_000L
+        private const val LEGACY_RESET_POLL_MS = 150L
+        private const val LEGACY_RESET_WAIT_MS = 2_000L
 
         /** 旧接口的 `getWifiApState()` 取值（WifiManager 里是 @hide 常量，这里写字面值）。 */
+        private const val WIFI_AP_STATE_DISABLING = 10
+        private const val WIFI_AP_STATE_DISABLED = 11
+        private const val WIFI_AP_STATE_ENABLING = 12
         private const val WIFI_AP_STATE_ENABLED = 13
         private const val WIFI_AP_STATE_FAILED = 14
 

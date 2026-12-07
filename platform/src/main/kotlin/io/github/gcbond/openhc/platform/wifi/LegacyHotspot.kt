@@ -1,9 +1,15 @@
 package io.github.gcbond.openhc.platform.wifi
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.net.ConnectivityManager
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.os.ResultReceiver
+import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.security.SecureRandom
 import java.util.BitSet
@@ -11,21 +17,12 @@ import java.util.BitSet
 /**
  * 安卓 8.0 以下（API 21～25）开热点用的旧接口。
  *
- * 系统从安卓 8.0 才提供「只供本地通信」的 `startLocalOnlyHotspot`；更早的版本只有隐藏接口
- * `WifiManager.setWifiApEnabled(WifiConfiguration, boolean)`（安卓 5.0～7.1 上是 `@SystemApi`，不在公开 SDK 里），
- * 它没有「只给本地用」的语义，就是把车机变成普通个人热点：**手机走这个热点上网时用的是车机的数据网络**
- * （车机没有联网时手机也上不了网，这一点和安卓 8.0 的本地热点不同）。
- *
- * 权限（AOSP 源码核实）：
- * - 安卓 5.0/5.1：`CHANGE_WIFI_STATE`（安装即授予）就够；
- * - 安卓 6.0～7.1：`WifiServiceImpl.setWifiApEnabled` 还会调 `ConnectivityManager.enforceTetherChangePermission`，
- *   它要求 `WRITE_SETTINGS` 的 appop（用户在系统设置里授权，`Settings.ACTION_MANAGE_WRITE_SETTINGS`）。
- *
- * 名字、密码由我们自己定（`OpenHC-xxxx` + 8 位随机数字），不用像新接口那样等系统生成再读回来。
- * 系统没有「热点开好了」的回调，只能轮询 `getWifiApState()`。
- *
- * 反射读隐藏接口：安卓 9 起才有非公开接口限制，这些车机（≤ 7.1）上不存在这个问题；
- * 万一以后的系统把接口拿掉，[enable] 会抛 [UnsupportedOperationException]，由调用方按失败报。
+ * - **安卓 5.0～6.0（API 21～23）**：走 `WifiManager.setWifiApEnabled(WifiConfiguration, boolean)`，`Tethering` 服务会跟着给热点网卡配网关地址和 DHCP。
+ * - **安卓 7.0～7.1（API 24～25）**：AOSP 把热点共享迁到了 `IConnectivityManager.startTethering(TETHERING_WIFI, ResultReceiver, boolean)`。
+ *   在这两代系统（如比亚迪 DiLink 1.0 / Android 7.1.2）上直接调 `WifiManager.setWifiApEnabled` 只会拉起 `hostapd` 射频（`getWifiApState()` 变成
+ *   `WIFI_AP_STATE_ENABLED`），但**不会触发 `Tethering` 给 `wlan0` 分配 `192.168.43.1` 网关地址和 DHCP**，表现为「热点开好了，但网卡上一直没有地址」。
+ *   两处系统服务内部校验的都是同一个 `ConnectivityManager.enforceTetherChangePermission`（无运营商锁的车机上即 `WRITE_SETTINGS` appop），
+ *   因此在 API 24～25 上优先走 `startTethering` / `stopTethering`，找不到或不支持时再退回 `setWifiApEnabled`。
  */
 object LegacyHotspot {
     /** 热点名前缀，后面接 4 位数字。 */
@@ -34,8 +31,14 @@ object LegacyHotspot {
     /** 热点密码长度（WPA2 要求 8 位以上）。 */
     private const val PASSPHRASE_LENGTH = 8
 
+    /** WiFi 共享网络类型编号（`ConnectivityManager.TETHERING_WIFI`）。 */
+    private const val TETHERING_WIFI = 0
+
     /** 只有安卓 8.0 以下才走这里。 */
     fun isLegacy(sdkInt: Int): Boolean = sdkInt < Build.VERSION_CODES.O
+
+    /** 安卓 7.0～7.1（API 24～25）优先走 `IConnectivityManager.startTethering`，否则热点网卡不会分配 IPv4 网关地址。 */
+    fun usesTethering(sdkInt: Int): Boolean = sdkInt in Build.VERSION_CODES.N until Build.VERSION_CODES.O
 
     /** 这个系统版本走旧接口时还要不要用户去系统设置里授权 `WRITE_SETTINGS`（安卓 6.0 起要）。 */
     fun needsWriteSettings(sdkInt: Int): Boolean = sdkInt in Build.VERSION_CODES.M until Build.VERSION_CODES.O
@@ -63,9 +66,9 @@ object LegacyHotspot {
     }
 
     /** 读旧配置里的频段、信道（隐藏字段，反射读；读不到传 null）。频段 0 = 2.4 GHz、1 = 5 GHz。 */
-    fun bandHint(config: WifiConfiguration?): io.github.gcbond.openhc.platform.wifi.HotspotBandHint? {
+    fun bandHint(config: WifiConfiguration?): HotspotBandHint? {
         if (config == null) return null
-        return io.github.gcbond.openhc.platform.wifi.LocalHotspotRules.bandHintFromLegacy(
+        return LocalHotspotRules.bandHintFromLegacy(
             intField(config, "apBand"),
             intField(config, "apChannel"),
         )
@@ -85,6 +88,134 @@ object LegacyHotspot {
         (1..PASSPHRASE_LENGTH).map { DIGITS[random.nextInt(DIGITS.length)] }.joinToString("")
 
     /**
+     * 安卓 7.0～7.1 走 `IConnectivityManager.startTethering` 开启带网关地址与 DHCP 的完整热点。
+     * - 系统现有热点配置已有合法网络名与 WPA2 口令时直接沿用（保留车机原本的 5 GHz 等设置，不改写车主配置）；
+     * - 系统现有热点无口令（开放热点）或读不到网络名时，先用 `setWifiApConfiguration` 写入 [fallbackConfig]。
+     *
+     * 返回系统是否收下了请求；找不到 `startTethering` 接口时返回 `null`，由调用方退回 [enable]。
+     * @throws SecurityException 权限不足（如未授予 `WRITE_SETTINGS` 或系统要求 `TETHER_PRIVILEGED`）。
+     */
+    @Suppress("DEPRECATION")
+    fun startTethering(
+        context: Context,
+        wifiManager: WifiManager,
+        fallbackConfig: WifiConfiguration,
+        onResult: (Int) -> Unit = {},
+    ): Boolean? {
+        val service = connectivityService(context) ?: return null
+        val method4 = findMethod(
+            service,
+            "startTethering",
+            Int::class.javaPrimitiveType!!,
+            ResultReceiver::class.java,
+            Boolean::class.javaPrimitiveType!!,
+            String::class.java,
+        )
+        val method3 = if (method4 == null) {
+            findMethod(
+                service,
+                "startTethering",
+                Int::class.javaPrimitiveType!!,
+                ResultReceiver::class.java,
+                Boolean::class.javaPrimitiveType!!,
+            )
+        } else {
+            null
+        }
+        val startMethod = method4 ?: method3 ?: return null
+
+        val existing = currentConfiguration(wifiManager)
+        if (existing == null || LocalHotspotRules.networkName(existing.SSID) == null || existing.preSharedKey.isNullOrEmpty()) {
+            setApConfiguration(wifiManager, fallbackConfig)
+        }
+
+        val receiver = object : ResultReceiver(null) {
+            override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                onResult(resultCode)
+            }
+        }
+        return try {
+            if (method4 != null) {
+                startMethod.invoke(service, TETHERING_WIFI, receiver, false, context.packageName)
+            } else {
+                startMethod.invoke(service, TETHERING_WIFI, receiver, false)
+            }
+            true
+        } catch (e: InvocationTargetException) {
+            when (val cause = e.cause) {
+                is SecurityException -> throw cause
+                is RuntimeException -> throw cause
+                else -> throw IllegalStateException("startTethering 失败：${cause?.javaClass?.simpleName}：${cause?.message}", cause)
+            }
+        } catch (e: IllegalAccessException) {
+            null
+        }
+    }
+
+    /** 关掉 `startTethering` 打开的 WiFi 热点；找不到接口返回 false。 */
+    fun stopTethering(context: Context): Boolean {
+        val service = connectivityService(context) ?: return false
+        val method2 = findMethod(service, "stopTethering", Int::class.javaPrimitiveType!!, String::class.java)
+        val method1 = if (method2 == null) findMethod(service, "stopTethering", Int::class.javaPrimitiveType!!) else null
+        val stopMethod = method2 ?: method1 ?: return false
+        return try {
+            if (method2 != null) {
+                stopMethod.invoke(service, TETHERING_WIFI, context.packageName)
+            } else {
+                stopMethod.invoke(service, TETHERING_WIFI)
+            }
+            true
+        } catch (_: ReflectiveOperationException) {
+            false
+        } catch (_: RuntimeException) {
+            false
+        }
+    }
+
+    /** 写入系统热点配置（仅当车机原本未配置热点口令时使用）。 */
+    private fun setApConfiguration(manager: WifiManager, config: WifiConfiguration): Boolean = try {
+        val method = WifiManager::class.java.getMethod("setWifiApConfiguration", WifiConfiguration::class.java)
+        method.invoke(manager, config) as? Boolean ?: false
+    } catch (_: ReflectiveOperationException) {
+        false
+    } catch (_: RuntimeException) {
+        false
+    }
+
+    private fun connectivityService(context: Context): Any? {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm != null) {
+            try {
+                val field = ConnectivityManager::class.java.getDeclaredField("mService")
+                field.isAccessible = true
+                field.get(cm)?.let { return it }
+            } catch (_: ReflectiveOperationException) {
+            } catch (_: RuntimeException) {
+            }
+        }
+        return try {
+            val binder = Class.forName("android.os.ServiceManager")
+                .getMethod("getService", String::class.java)
+                .invoke(null, Context.CONNECTIVITY_SERVICE) as? IBinder ?: return null
+            Class.forName("android.net.IConnectivityManager\$Stub")
+                .getMethod("asInterface", IBinder::class.java)
+                .invoke(null, binder)
+        } catch (_: ReflectiveOperationException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    private fun findMethod(target: Any, name: String, vararg types: Class<*>): Method? = try {
+        target.javaClass.getMethod(name, *types)
+    } catch (_: NoSuchMethodException) {
+        null
+    } catch (_: RuntimeException) {
+        null
+    }
+
+    /**
      * 开或关热点。[config] 为 null 表示关掉。返回系统有没有收下这次调用（`false` = 系统说没成功）。
      *
      * @throws SecurityException 没有 `CHANGE_WIFI_STATE`，或安卓 6.0 起没有 `WRITE_SETTINGS`。
@@ -95,7 +226,7 @@ object LegacyHotspot {
         val method = setApMethod() ?: throw UnsupportedOperationException("这个系统没有 setWifiApEnabled（安卓 8.0 起用本地热点）")
         return try {
             method.invoke(manager, config, enabled) as? Boolean ?: false
-        } catch (e: java.lang.reflect.InvocationTargetException) {
+        } catch (e: InvocationTargetException) {
             when (val cause = e.cause) {
                 is SecurityException -> throw cause
                 is RuntimeException -> throw cause
@@ -106,7 +237,7 @@ object LegacyHotspot {
         }
     }
 
-    /** 热点现在的状态（[WifiManager.WIFI_AP_STATE_ENABLED] 等）；读不到返回 -1。 */
+    /** 热点现在的状态（`WIFI_AP_STATE_ENABLED` 等）；读不到返回 -1。 */
     fun state(manager: WifiManager): Int = try {
         val method = WifiManager::class.java.getMethod("getWifiApState")
         method.invoke(manager) as? Int ?: -1
