@@ -26,11 +26,13 @@ jobs:
             printf '%s' "$IDENTITY_JSON" > /tmp/openhc-identity/openhc-identity.json
             echo "OPENHC_IDENTITY_DIR=/tmp/openhc-identity" >> "$GITHUB_ENV"
           fi
-      - name: 检查并构建调试包
-        run: ./gradlew --console=plain check assembleDebug
+      - name: 构建热点诊断包并运行单元测试
+        run: ./gradlew --console=plain :app:assembleDebug :platform:testDebugUnitTest :app:testDebugUnitTest
       - name: 上传 APK 构建产物
         uses: actions/upload-artifact@v4
         with:
-          name: OpenHC-dilink-debug-apk
+          name: OpenHC-DiLink7-Hotspot-417
           path: app/build/outputs/apk/debug/*.apk
           retention-days: 30
+      - name: 完整项目检查
+        run: ./gradlew --console=plain check
