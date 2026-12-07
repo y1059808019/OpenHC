@@ -201,6 +201,7 @@ class LocalHotspotOwner private constructor(context: Context) {
         private var stage = Stage.NEW
         private var info: ReservationInfo? = null
         private var addressDeadline = 0L
+        private var reportAddressAt = Long.MAX_VALUE
         private var infoDeadline = 0L
         private var wlanFallbackAt = 0L
         private val poll = Runnable { pollAddress() }
@@ -257,7 +258,13 @@ class LocalHotspotOwner private constructor(context: Context) {
             // 车机自己的 WiFi 还开着（能一边连 WiFi 一边开热点）时，「只有一个 wlan 地址就用它」的兜底推迟一会儿再用，
             // 免得热点网卡的地址还没出现就选了车机 WiFi 的地址；开热点时 WiFi 会断开的车机不用等。
             val wlanFallback = !stationEnabled() || now() >= wlanFallbackAt
-            val picked = LocalHotspotRules.pickInterface(before, snapshot(), stationIpv4(), wlanFallback)
+            val current = snapshot()
+            val station = stationIpv4()
+            val picked = LocalHotspotRules.pickInterface(before, current, station, wlanFallback)
+            if (now() >= reportAddressAt) {
+                reportAddressAt = Long.MAX_VALUE
+                log("热点取址满 3 秒：开启前=$before，当前=$current，车机 WiFi 地址=$station，允许 wlan 回退=$wlanFallback，选中=$picked")
+            }
             // 挂上了热点信息回调、回报还没到：再等一会儿（最多 INFO_WAIT_MS），拿到实际频率和 BSSID 再交出去。
             val waitInfo = infoWatcher?.let { it.registered && it.frequencyMhz == 0 } == true && now() < infoDeadline
             if (picked != null && !waitInfo) return ready(picked.first, picked.second)
@@ -269,8 +276,7 @@ class LocalHotspotOwner private constructor(context: Context) {
                 handler.postDelayed(poll, ADDRESS_POLL_MS)
                 return
             }
-            val snap = snapshot()
-            log("等待热点网卡地址超时，当前网卡快照：$snap，stationIp=${stationIpv4()}")
+            log("等待热点网卡地址超时：开启前=$before，当前=$current，车机 WiFi 地址=$station，允许 wlan 回退=$wlanFallback，选中=$picked")
             val waitSec = if (LegacyHotspot.isLegacy(Build.VERSION.SDK_INT)) LEGACY_ADDRESS_WAIT_MS / 1000 else ADDRESS_WAIT_MS / 1000
             fail("热点开好了，但 $waitSec 秒内没在网卡上找到它的地址")
         }
@@ -309,7 +315,9 @@ class LocalHotspotOwner private constructor(context: Context) {
             info = read
             stage = Stage.WAITING_ADDRESS
             wlanFallbackAt = 0L
-            addressDeadline = now() + LEGACY_ADDRESS_WAIT_MS
+            val started = now()
+            addressDeadline = started + LEGACY_ADDRESS_WAIT_MS
+            if (Build.VERSION.SDK_INT in 24..25) reportAddressAt = started + ADDRESS_WAIT_MS
             pollAddress()
         }
 
