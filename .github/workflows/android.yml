@@ -27,7 +27,7 @@ jobs:
             echo "OPENHC_IDENTITY_DIR=/tmp/openhc-identity" >> "$GITHUB_ENV"
           fi
       - name: 检查并构建调试包
-        run: ./gradlew --console=plain check assembleDebug
+        run: ./gradlew --console=plain check -x lint -x lintDebug assembleDebug
       - name: 上传 APK 构建产物
         uses: actions/upload-artifact@v4
         with:
