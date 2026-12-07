@@ -14,6 +14,8 @@
         所以声明这个普通权限（安装即授予）来满足；本应用不用它改任何网络设置。
     -->
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <!-- 安卓 7.0～7.1 走 ConnectivityService.startTethering 开热点时，系统内部 isTetheringSupported() 会检查这个普通权限。 -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- 安卓 13 起显示前台服务通知要用户授权；拒绝了连接照常进行，只是看不到通知。 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!--
