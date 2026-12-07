@@ -37,6 +37,7 @@ import io.github.gcbond.openhc.core.session.WirelessEvent
 import io.github.gcbond.openhc.core.session.WirelessReceiverConfig
 import io.github.gcbond.openhc.core.session.WirelessReceiverSession
 import io.github.gcbond.openhc.core.session.WirelessRunnerBridge
+import io.github.gcbond.openhc.core.session.WirelessTimeouts
 import io.github.gcbond.openhc.input.MediaKeys
 import io.github.gcbond.openhc.platform.bluetooth.BleBeacon
 import io.github.gcbond.openhc.platform.bluetooth.BluetoothStatus
@@ -47,6 +48,7 @@ import io.github.gcbond.openhc.platform.media.VideoDecoder
 import io.github.gcbond.openhc.platform.wifi.CarHotspot
 import io.github.gcbond.openhc.platform.wifi.CarHotspotSettings
 import io.github.gcbond.openhc.platform.wifi.CarHotspotSwitch
+import io.github.gcbond.openhc.platform.wifi.LegacyHotspot
 import io.github.gcbond.openhc.platform.wifi.LocalHotspotOwner
 import io.github.gcbond.openhc.platform.wifi.MacText
 import io.github.gcbond.openhc.platform.wifi.WifiDirectGroupOwner
@@ -563,7 +565,11 @@ class WirelessController(
                 supportsUsb = true,
                 touchInput = true,
                 mediaKeyInput = MediaKeyPreferences(app).enabled,
-                timeouts = WirelessNetworkPlan.timeouts(),
+                timeouts = if (LegacyHotspot.usesTethering(Build.VERSION.SDK_INT)) {
+                    WirelessTimeouts(networkStartMillis = 30_000L)
+                } else {
+                    WirelessNetworkPlan.timeouts()
+                },
                 audio = audio,
                 mic = mic,
                 probeServiceTypes = probeServices,

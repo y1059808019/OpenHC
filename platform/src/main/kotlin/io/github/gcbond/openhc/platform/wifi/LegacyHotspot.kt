@@ -1,7 +1,10 @@
 package io.github.gcbond.openhc.platform.wifi
 
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiManager
@@ -9,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.ResultReceiver
+import android.provider.Settings
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.security.SecureRandom
@@ -264,6 +268,40 @@ object LegacyHotspot {
         null
     } catch (e: RuntimeException) {
         null
+    }
+
+    /** 打开车机系统「个人热点 / 共享网络」设置页，让车主只需点一下开关。 */
+    fun openHotspotSettings(context: Context): Boolean {
+        val candidates = listOf(
+            Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.TetherSettings")),
+            Intent(Settings.ACTION_WIRELESS_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS),
+        )
+        for (intent in candidates) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                context.startActivity(intent)
+                return true
+            } catch (_: ActivityNotFoundException) {
+            } catch (_: SecurityException) {
+            } catch (_: RuntimeException) {
+            }
+        }
+        return false
+    }
+
+    /** 检测到系统热点就绪后，把本应用拉回前台继续投屏（安卓 7.x 允许后台服务拉起）。 */
+    fun bringAppToForeground(context: Context) {
+        val launch = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return
+        launch.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+        )
+        try {
+            context.startActivity(launch)
+        } catch (_: RuntimeException) {
+        }
     }
 
     private const val DIGITS = "0123456789"
