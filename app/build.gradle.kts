@@ -87,8 +87,8 @@ android {
         // 连上没握手就被关也继续往下扫、通道号等认证通过后才记。
         // rk3399（安卓 7.1.2）+ Mate 80 实测：首次连接扫到通道 7 成功、投屏 1920x1080@60；
         // 第二次直接用记住的通道 7，1 秒内连上。
-        versionCode = 415
-        versionName = "0.3.6-android6"
+        versionCode = 416
+        versionName = "0.3.6-android6-dilink"
     }
 
     sourceSets {
