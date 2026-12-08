@@ -174,6 +174,9 @@ sealed class WirelessSignal {
     /** 自动回连没在等的原因变了（null = 没有要说明的）。 */
     data class AutoHoldChanged(val hold: AutoHold?) : WirelessSignal()
 
+    /** 安卓 7.x 等待车主手动打开车机热点的提示变化（waiting=false 时清除）。 */
+    data class ManualHotspotChanged(val waiting: Boolean, val remainingSeconds: Int?) : WirelessSignal()
+
     /**
      * 权限已经补齐（从系统设置页回来时复查）。空闲时把还挂着的权限类提示清掉：
      * 车主已经在系统设置里给了权限，界面上那条「请去打开」就过时了。
@@ -218,6 +221,10 @@ data class WirelessUiState(
     val phoneConnected: Boolean = false,
     /** 这次连接手机加入的是车机建的 WiFi 直连组（不是热点）：WiFi 那几步的说法跟着变。只在连接进行中有意义。 */
     val direct: Boolean = false,
+    /** 安卓 7.x 正在等待车主手动打开车机热点（显示黄色提示文案）。 */
+    val waitingManualHotspot: Boolean = false,
+    /** 等待手动打开车机热点的倒计时剩余秒数；null 表示扫码页常驻提醒（不倒计时）。 */
+    val manualHotspotSeconds: Int? = null,
 ) {
     /** 回控已就绪且手机接受触摸。 */
     val inputReady: Boolean get() = projection.inputReady
@@ -287,6 +294,15 @@ object WirelessReducer {
         is WirelessSignal.Beacon -> if (state.phase in ATTEMPT_PHASES) state.copy(beacon = signal.status) else state
 
         is WirelessSignal.AutoHoldChanged -> state.copy(autoHold = signal.hold)
+
+        is WirelessSignal.ManualHotspotChanged -> if (live(state)) {
+            state.copy(
+                waitingManualHotspot = signal.waiting,
+                manualHotspotSeconds = if (signal.waiting) signal.remainingSeconds else null,
+            )
+        } else {
+            state.copy(waitingManualHotspot = false, manualHotspotSeconds = null)
+        }
 
         // 只清权限类的提示：连接失败、蓝牙没开之类的原因和权限无关，不能被这一下抹掉。
         WirelessSignal.PermissionsSatisfied -> when (state.notice) {

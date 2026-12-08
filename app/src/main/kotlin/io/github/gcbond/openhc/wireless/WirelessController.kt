@@ -566,7 +566,7 @@ class WirelessController(
                 touchInput = true,
                 mediaKeyInput = MediaKeyPreferences(app).enabled,
                 timeouts = if (LegacyHotspot.usesTethering(Build.VERSION.SDK_INT)) {
-                    WirelessTimeouts(networkStartMillis = 30_000L)
+                    WirelessTimeouts(networkStartMillis = 17_000L)
                 } else {
                     WirelessNetworkPlan.timeouts()
                 },
@@ -1102,7 +1102,9 @@ class WirelessController(
                 } else {
                     // 收尾已经开始（停止之前排着的认证通过才走到这里）：别把收尾马上要排的复查取消掉。
                     if (!tearingDown) wifiRestore.onHotspotRequested()
-                    LocalHotspotOwner.get(app).create(events) { Log.i(TAG, "[$id] 热点：$it") }
+                    val owner = LocalHotspotOwner.get(app)
+                    bindManualHotspotListener(owner)
+                    owner.create(events) { Log.i(TAG, "[$id] 热点：$it") }
                 }
             },
             // 直连：不开热点、不动车机自己的 WiFi，所以也不排「恢复车机 WiFi」。
@@ -1469,7 +1471,16 @@ class WirelessController(
     /** 申请把热点开好留着；之前排的「恢复车机 WiFi」复查作废（WiFi 马上又会被热点顶掉）。 */
     private fun warmHotspot() {
         wifiRestore.onHotspotRequested()
-        LocalHotspotOwner.get(app).keepWarm { Log.i(TAG, "热点：$it") }
+        val owner = LocalHotspotOwner.get(app)
+        bindManualHotspotListener(owner)
+        owner.keepWarm { Log.i(TAG, "热点：$it") }
+    }
+
+    private fun bindManualHotspotListener(owner: LocalHotspotOwner) {
+        if (!LegacyHotspot.usesTethering(Build.VERSION.SDK_INT)) return
+        owner.setManualWaitListener { wait ->
+            post { apply(WirelessSignal.ManualHotspotChanged(wait != null, wait?.remainingSeconds)) }
+        }
     }
 
     private companion object {

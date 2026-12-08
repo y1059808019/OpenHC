@@ -48,6 +48,12 @@ interface LocalHotspotEvents {
     fun onLost(message: String)
 }
 
+/** 安卓 7.x 等待车主手动打开车机热点的状态（null = 不在等待手动开启）。 */
+data class ManualHotspotWait(
+    /** 剩余倒计时秒数；null 表示扫码等待阶段（只提醒、不倒计时、不强退）。 */
+    val remainingSeconds: Int? = null,
+)
+
 /** 一次开热点。[start] 开始申请，[stop] 关掉（不等手机离开）；两者都不阻塞，可以在任意线程调用。 */
 interface LocalHotspotHandle {
     fun start()
@@ -99,7 +105,7 @@ class LocalHotspotOwner private constructor(context: Context) {
 
     private val machine = HotspotRequestMachine(
         answerTimeoutMillis = if (LegacyHotspot.usesTethering(Build.VERSION.SDK_INT)) {
-            LEGACY_MANUAL_WAIT_MS
+            LEGACY_MANUAL_WAIT_MS + 1_000L
         } else {
             HotspotRequestMachine.ANSWER_TIMEOUT_MILLIS
         },
@@ -141,8 +147,14 @@ class LocalHotspotOwner private constructor(context: Context) {
     /** 旧接口：申请前车机热点本来就开着且已有网关地址（车主自己开的），结束时不关。 */
     private var legacyWasAlreadyOn = false
 
-    /** 旧接口：安卓 7.x 上 `startTethering` 被系统拒绝，已拉起系统热点页等待车主点开开关。 */
+    /** 旧接口：安卓 7.x 上 `startTethering` 被系统拒绝，等待车主手动打开车机热点。 */
     private var legacyWaitingManual = false
+
+    /** 旧接口：等待车主手动打开热点的截止时刻（0 = 扫码等待阶段，暂不倒计时）。 */
+    private var legacyManualDeadline = 0L
+
+    /** 最近一次推给界面的手动开热点提示（去重，避免每 250 ms 重复刷界面）。 */
+    private var lastManualWait: ManualHotspotWait? = null
 
     /** 旧接口：申请前若残留无地址的异常热点状态，先关掉等它回到 DISABLED 再重开。 */
     private var legacyResetDeadline = 0L
@@ -159,6 +171,15 @@ class LocalHotspotOwner private constructor(context: Context) {
 
     @Volatile
     private var busyNow = false
+
+    @Volatile
+    private var manualWaitListener: ((ManualHotspotWait?) -> Unit)? = null
+
+    /** 监听「等待车主手动打开热点」的状态变化（回调在热点工作线程触发）。 */
+    fun setManualWaitListener(listener: ((ManualHotspotWait?) -> Unit)?) {
+        manualWaitListener = listener
+        handler.post { listener?.invoke(lastManualWait) }
+    }
 
     private val idLock = Any()
     private var nextId = 1
@@ -223,6 +244,11 @@ class LocalHotspotOwner private constructor(context: Context) {
                 stage = Stage.WAITING_SYSTEM
                 runs[id] = this
                 drive { machine.start(id, now()) }
+                // 扫码页阶段一直在后台提醒但未倒计时；现在手机认证通过、正式要热点了，立刻起 15 秒倒计时。
+                if (legacyWaitingManual && machine.owner == id && legacyManualDeadline == 0L) {
+                    legacyManualDeadline = now() + LEGACY_MANUAL_WAIT_MS
+                    notifyManualWait(ManualHotspotWait(remainingSeconds = (LEGACY_MANUAL_WAIT_MS / 1000L).toInt()))
+                }
             }
         }
 
@@ -505,6 +531,8 @@ class LocalHotspotOwner private constructor(context: Context) {
         legacyConfig = config
         legacyUsedTethering = false
         legacyWaitingManual = false
+        legacyManualDeadline = 0L
+        notifyManualWait(null)
 
         if (LegacyHotspot.usesTethering(Build.VERSION.SDK_INT)) {
             var tetherError: String? = null
@@ -527,17 +555,21 @@ class LocalHotspotOwner private constructor(context: Context) {
                 return
             }
             // 安卓 7.0～7.1 上 startTethering 被系统拒绝（如 MANAGE_USERS）时，裸 setWifiApEnabled 不会配 IP；
-            // 直接拉起车机系统热点页让车主点一下开关，本线程继续在后台等网卡出现 IP 后自动接续投屏。
-            if (tetherError != null && LegacyHotspot.openHotspotSettings(appContext)) {
+            // 不弹系统设置页（部分车机如比亚迪会弹「不支持」），改为界面内黄字提示车主手动打开热点并在后台持续搜索。
+            if (tetherError != null) {
                 legacyWaitingManual = true
                 legacyWasAlreadyOn = true
-                note("startTethering 被系统拒绝（$tetherError），已打开车机热点设置页，请点开个人热点（${LEGACY_MANUAL_WAIT_MS / 1000} 秒内自动继续）")
-                legacyDeadline = now() + LEGACY_MANUAL_WAIT_MS
+                if (machine.owner != null) {
+                    legacyManualDeadline = now() + LEGACY_MANUAL_WAIT_MS
+                    notifyManualWait(ManualHotspotWait(remainingSeconds = (LEGACY_MANUAL_WAIT_MS / 1000L).toInt()))
+                    note("startTethering 被系统拒绝（$tetherError），等待手动打开车机热点（${LEGACY_MANUAL_WAIT_MS / 1000} 秒倒计时）")
+                } else {
+                    legacyManualDeadline = 0L
+                    notifyManualWait(ManualHotspotWait(remainingSeconds = null))
+                    note("startTethering 被系统拒绝（$tetherError），扫码等待阶段提示车主手动打开车机热点")
+                }
                 legacyPoll()
                 return
-            }
-            if (tetherError != null) {
-                note("startTethering 被系统拒绝（$tetherError），且无法打开系统设置页，退回 setWifiApEnabled")
             }
         }
 
@@ -574,11 +606,12 @@ class LocalHotspotOwner private constructor(context: Context) {
             }
             if (picked != null) {
                 legacyWaitingManual = false
+                legacyManualDeadline = 0L
+                notifyManualWait(null)
                 before = emptyMap()
                 val read = readLegacyConfiguration(manager)
                 legacyInfo = read
-                note("检测到车机系统热点已就绪（网卡 ${picked.first}，${picked.second}，加密 ${read.security.label}），自动切回 OpenHC 继续连接")
-                LegacyHotspot.bringAppToForeground(appContext)
+                note("检测到车机系统热点已就绪（网卡 ${picked.first}，${picked.second}，加密 ${read.security.label}），继续连接")
                 when {
                     LocalHotspotRules.networkName(read.ssid) == null -> return rejected("读不到热点的网络名")
                     read.passphrase.isNullOrEmpty() -> return rejected("热点没有口令，手机按这套连接方式连不上")
@@ -586,10 +619,21 @@ class LocalHotspotOwner private constructor(context: Context) {
                 drive { machine.onStarted(now()) }
                 return
             }
-            if (now() >= legacyDeadline) {
-                legacyWaitingManual = false
-                legacyWasAlreadyOn = false
-                return rejected("等待手动开启车机热点超时（${LEGACY_MANUAL_WAIT_MS / 1000} 秒内未检测到热点地址）")
+            if (machine.owner != null) {
+                if (legacyManualDeadline == 0L) legacyManualDeadline = now() + LEGACY_MANUAL_WAIT_MS
+                val remainingMs = legacyManualDeadline - now()
+                if (remainingMs <= 0L) {
+                    legacyWaitingManual = false
+                    legacyManualDeadline = 0L
+                    legacyWasAlreadyOn = false
+                    notifyManualWait(null)
+                    return rejected("未检测到车机热点，请手动打开热点后再试")
+                }
+                val secs = ((remainingMs + 999L) / 1000L).toInt().coerceIn(1, (LEGACY_MANUAL_WAIT_MS / 1000L).toInt())
+                notifyManualWait(ManualHotspotWait(remainingSeconds = secs))
+            } else {
+                legacyManualDeadline = 0L
+                notifyManualWait(ManualHotspotWait(remainingSeconds = null))
             }
             handler.postDelayed(legacyPollTask, LEGACY_POLL_MS)
             return
@@ -646,6 +690,12 @@ class LocalHotspotOwner private constructor(context: Context) {
         }
     }
 
+    private fun notifyManualWait(wait: ManualHotspotWait?) {
+        if (lastManualWait == wait) return
+        lastManualWait = wait
+        manualWaitListener?.invoke(wait)
+    }
+
     /** 申请和系统回话写到谁的日志里：有连接在用热点写它的，没有写先开好留着时给的。只在工作线程上调用。 */
     private fun note(message: String) = currentLog()(message)
 
@@ -695,6 +745,8 @@ class LocalHotspotOwner private constructor(context: Context) {
             legacyConfig = null
             legacyInfo = null
             legacyWaitingManual = false
+            legacyManualDeadline = 0L
+            notifyManualWait(null)
             return releaseLegacy()
         }
         val held = reservation ?: return
@@ -850,7 +902,7 @@ class LocalHotspotOwner private constructor(context: Context) {
         /** 旧接口（安卓 8.0 以下）开热点：多久查一次状态、最多等多久。 */
         private const val LEGACY_POLL_MS = 250L
         private const val LEGACY_START_WAIT_MS = 10_000L
-        private const val LEGACY_MANUAL_WAIT_MS = 30_000L
+        private const val LEGACY_MANUAL_WAIT_MS = 15_000L
         private const val LEGACY_RESET_POLL_MS = 150L
         private const val LEGACY_RESET_WAIT_MS = 2_000L
 

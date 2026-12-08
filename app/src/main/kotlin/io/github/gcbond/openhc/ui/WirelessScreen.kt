@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -27,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.github.gcbond.openhc.R
@@ -164,6 +166,7 @@ private fun QrAndPin(qr: String, pin: String?, size: QrPinSize) {
 private fun ScanTexts(state: WirelessUiState) {
     val compact = LocalCompact.current
     BodyText(wirelessHint(state))
+    ManualHotspotPrompt(state)
     Line(stringResource(R.string.home_connect_or_cable), Palette.Muted)
     if (state.addressMismatch) Line(stringResource(R.string.wireless_warning_manual_address), Palette.Warn)
     state.notice?.let { Line(wirelessNoticeText(it), Palette.Warn) }
@@ -179,6 +182,7 @@ private const val QR_EXTRA_QUIET = 0.04f
 internal fun WirelessStatusBody(state: WirelessUiState) {
     val compact = LocalCompact.current
     BodyText(wirelessHint(state))
+    ManualHotspotPrompt(state)
     Line(wirelessNetworkText(state), Palette.Muted)
     state.pinCode?.let { pin ->
         BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 14.dp)) {
@@ -193,6 +197,39 @@ internal fun WirelessStatusBody(state: WirelessUiState) {
     if (state.addressMismatch) Line(stringResource(R.string.wireless_warning_manual_address), Palette.Warn)
     state.notice?.let { Line(wirelessNoticeText(it), Palette.Warn) }
     state.beacon?.let { wirelessBeaconText(it) }?.let { Line(it, Palette.Muted) }
+}
+
+/** 安卓 7.x 等待车主手动打开车机热点时的醒目黄色文案提示（不弹窗、不跳转系统页）。 */
+@Composable
+private fun ManualHotspotPrompt(state: WirelessUiState) {
+    if (!state.waitingManualHotspot) return
+    val compact = LocalCompact.current
+    val secs = state.manualHotspotSeconds
+    val text = if (secs != null) {
+        "热点搜索中，请手动打开热点（${secs}s）"
+    } else {
+        "热点搜索中，请手动打开热点"
+    }
+    Row(
+        Modifier
+            .padding(top = 12.dp)
+            .widthIn(max = 560.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Palette.WarnBackground)
+            .border(1.dp, Palette.WarnBorder, RoundedCornerShape(14.dp))
+            .padding(horizontal = 16.dp, vertical = if (compact) 10.dp else 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(Glyphs.Alert, contentDescription = null, tint = Palette.Warn, modifier = Modifier.size(22.dp))
+        Text(
+            text,
+            style = UiType.cardText(compact).copy(fontWeight = FontWeight.Bold),
+            color = Palette.Warn,
+            modifier = Modifier.weight(1f),
+        )
+    }
 }
 
 /** 空闲时自动连接没在等的原因里只是说明的那些（要车主处理的在首页上方的提示条里，见 [needsAction]）。 */

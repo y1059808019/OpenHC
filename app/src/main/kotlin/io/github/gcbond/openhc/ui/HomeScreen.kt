@@ -212,7 +212,13 @@ private fun ConnectCard(
                 } else {
                     Hero(
                         fillHeight,
-                        top = { StatusHead(Glyphs.Wifi, wirelessPhaseTitle(wireless), Palette.Text) },
+                        top = {
+                            StatusHead(
+                                Glyphs.Wifi,
+                                wirelessPhaseTitle(wireless),
+                                if (wireless.waitingManualHotspot) Palette.Warn else Palette.Text,
+                            )
+                        },
                         body = { WirelessStatusBody(wireless) },
                         buttons = { WirelessActiveButtons(wireless, wirelessActions) },
                     )
