@@ -26,11 +26,33 @@ jobs:
             printf '%s' "$IDENTITY_JSON" > /tmp/openhc-identity/openhc-identity.json
             echo "OPENHC_IDENTITY_DIR=/tmp/openhc-identity" >> "$GITHUB_ENV"
           fi
-      - name: 检查并构建调试包
-        run: ./gradlew --console=plain check -x lint -x lintDebug assembleDebug
+      - name: 准备可选发布签名（若仓库 Secrets 中配置了 OPENHC_SIGNING_JSON）
+        env:
+          SIGNING_JSON: ${{ secrets.OPENHC_SIGNING_JSON }}
+        run: |
+          if [ -n "$SIGNING_JSON" ]; then
+            python3 - <<'PY'
+          import base64, json, os
+          data = json.loads(os.environ["SIGNING_JSON"])
+          os.makedirs("/tmp/openhc-signing", exist_ok=True)
+          ks = "/tmp/openhc-signing/release.p12"
+          with open(ks, "wb") as f:
+              f.write(base64.b64decode(data["keystoreBase64"]))
+          props = "/tmp/openhc-signing/signing.properties"
+          with open(props, "w", encoding="utf-8") as f:
+              f.write(f"storeFile={ks}\n")
+              f.write(f"storePassword={data['storePassword']}\n")
+              f.write(f"keyAlias={data['keyAlias']}\n")
+              f.write(f"keyPassword={data['keyPassword']}\n")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"OPENHC_SIGNING={props}\n")
+          PY
+          fi
+      - name: 检查并构建正式包
+        run: ./gradlew --console=plain check -x lint -x lintDebug assembleRelease
       - name: 上传 APK 构建产物
         uses: actions/upload-artifact@v4
         with:
-          name: OpenHC-dilink-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: OpenHC-dilink-release-apk
+          path: app/build/outputs/apk/release/*.apk
           retention-days: 30
